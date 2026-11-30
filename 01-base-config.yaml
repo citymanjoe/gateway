@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: omni-gateway
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gateway-secrets
+  namespace: omni-gateway
+type: Opaque
+stringData:
+  PG_PASSWORD: "replace-with-pg-secret"
+  MTN_SYS_ID: "mtn_prod_esme"
+  MTN_SYS_PASS: "replace-with-mtn-pass"
+  GLO_SYS_ID: "glo_prod_esme"
+  GLO_SYS_PASS: "replace-with-glo-pass"
+  AIRTEL_SYS_ID: "airtel_prod_esme"
+  AIRTEL_SYS_PASS: "replace-with-airtel-pass"
+  SES_SMTP_USER: "AKIAIOSFODNN7EXAMPLE"
+  SES_SMTP_PASS: "replace-with-ses-smtp-pass"
+  KAFKA_SASL_USERNAME: "gateway-kafka-user"
+  KAFKA_SASL_PASSWORD: "replace-with-kafka-secret"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-env-config
+  namespace: omni-gateway
+data:
+  SPRING_PROFILES_ACTIVE: "prod"
+  JAVA_TOOL_OPTIONS: >-
+    -XX:+UseZGC
+    -XX:+ZGenerational
+    -XX:MaxRAMPercentage=75.0
+    -XX:InitialRAMPercentage=75.0
+    -Djava.security.egd=file:/dev/./urandom

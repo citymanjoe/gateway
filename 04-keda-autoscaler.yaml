@@ -1,0 +1,142 @@
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: keda-kafka-auth
+  namespace: omni-gateway
+spec:
+  secretTargetRef:
+    - parameter: username
+      name: gateway-secrets
+      key: KAFKA_SASL_USERNAME
+    - parameter: password
+      name: gateway-secrets
+      key: KAFKA_SASL_PASSWORD
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: omni-gateway-workers-scaler
+  namespace: omni-gateway
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: omni-gateway-workers
+  pollingInterval: 5       # Poll Kafka broker offsets every 5 seconds for sub-minute burst response
+  cooldownPeriod: 180      # Wait 3 minutes after lag clears before scaling down
+  minReplicaCount: 4       # Keep 4 pods warm with active MTN/GLO/AIRTEL SMPP TRX binds
+  maxReplicaCount: 32      # Matches max Kafka partition count (32) so no consumer pods sit idle
+  fallback:
+    failureThreshold: 3
+    replicas: 8            # Safe baseline if Kafka metadata query temporarily fails
+  advanced:
+    restoreToOriginalReplicaCount: false
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0 # Scale up immediately on burst
+          policies:
+            - type: Percent
+              value: 200              # Double pod count every 15s during 1M/min spikes
+              periodSeconds: 15
+            - type: Pods
+              value: 8                # Or add up to 8 pods every 15s
+              periodSeconds: 15
+          selectPolicy: Max
+        scaleDown:
+          stabilizationWindowSeconds: 300 # Prevent flapping and SMPP bind thrashing
+          policies:
+            - type: Pods
+              value: 2                # Drain and remove at most 2 pods per minute
+              periodSeconds: 60
+          selectPolicy: Min
+  triggers:
+    # 1. Transactional SMS - MTN (32 partitions)
+    - type: kafka
+      name: sms-tx-mtn-lag
+      metadata:
+        bootstrapServers: kafka-1:9092,kafka-2:9092,kafka-3:9092
+        consumerGroup: cg-smpp-workers
+        topic: sms.tx.mtn
+        lagThreshold: "2000"
+        activationLagThreshold: "100"
+        offsetResetPolicy: earliest
+        sasl: scram_sha512
+        tls: enable
+      authenticationRef:
+        name: keda-kafka-auth
+
+    # 2. Transactional SMS - GLO (24 partitions)
+    - type: kafka
+      name: sms-tx-glo-lag
+      metadata:
+        bootstrapServers: kafka-1:9092,kafka-2:9092,kafka-3:9092
+        consumerGroup: cg-smpp-workers
+        topic: sms.tx.glo
+        lagThreshold: "2000"
+        activationLagThreshold: "100"
+        offsetResetPolicy: earliest
+        sasl: scram_sha512
+        tls: enable
+      authenticationRef:
+        name: keda-kafka-auth
+
+    # 3. Transactional SMS - AIRTEL (32 partitions)
+    - type: kafka
+      name: sms-tx-airtel-lag
+      metadata:
+        bootstrapServers: kafka-1:9092,kafka-2:9092,kafka-3:9092
+        consumerGroup: cg-smpp-workers
+        topic: sms.tx.airtel
+        lagThreshold: "2000"
+        activationLagThreshold: "100"
+        offsetResetPolicy: earliest
+        sasl: scram_sha512
+        tls: enable
+      authenticationRef:
+        name: keda-kafka-auth
+
+    # 4. Promotional Bulk SMS (64 partitions)
+    - type: kafka
+      name: sms-promo-lag
+      metadata:
+        bootstrapServers: kafka-1:9092,kafka-2:9092,kafka-3:9092
+        consumerGroup: cg-smpp-workers
+        topic: sms.promo.bulk
+        lagThreshold: "5000"
+        activationLagThreshold: "500"
+        offsetResetPolicy: earliest
+        sasl: scram_sha512
+        tls: enable
+      authenticationRef:
+        name: keda-kafka-auth
+
+    # 5. Transactional Email (32 partitions)
+    - type: kafka
+      name: email-tx-lag
+      metadata:
+        bootstrapServers: kafka-1:9092,kafka-2:9092,kafka-3:9092
+        consumerGroup: cg-email-workers
+        topic: email.tx.high
+        lagThreshold: "2000"
+        activationLagThreshold: "100"
+        offsetResetPolicy: earliest
+        sasl: scram_sha512
+        tls: enable
+      authenticationRef:
+        name: keda-kafka-auth
+
+    # 6. Promotional Bulk Email (64 partitions)
+    - type: kafka
+      name: email-promo-lag
+      metadata:
+        bootstrapServers: kafka-1:9092,kafka-2:9092,kafka-3:9092
+        consumerGroup: cg-email-workers
+        topic: email.promo.bulk
+        lagThreshold: "5000"
+        activationLagThreshold: "500"
+        offsetResetPolicy: earliest
+        sasl: scram_sha512
+        tls: enable
+      authenticationRef:
+        name: keda-kafka-auth

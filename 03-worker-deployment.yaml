@@ -1,0 +1,60 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omni-gateway-workers
+  namespace: omni-gateway
+  labels:
+    app: omni-gateway-workers
+spec:
+  replicas: 4 # Baseline minimum; KEDA overrides and manages replica count dynamically
+  selector:
+    matchLabels:
+      app: omni-gateway-workers
+  template:
+    metadata:
+      labels:
+        app: omni-gateway-workers
+    spec:
+      terminationGracePeriodSeconds: 60
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: omni-gateway-workers
+      containers:
+        - name: worker
+          image: registry.example.com/omni-gateway:1.0.0
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: gateway-env-config
+            - secretRef:
+                name: gateway-secrets
+          resources:
+            requests:
+              cpu: "2000m"
+              memory: "4Gi"
+            limits:
+              cpu: "4000m"
+              memory: "6Gi"
+          lifecycle:
+            preStop:
+              exec:
+                # Allow 15s for Spring Boot graceful shutdown to pause Kafka listeners & drain SMPP windows
+                command: ["sh", "-c", "sleep 15"]
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 25
+            periodSeconds: 10

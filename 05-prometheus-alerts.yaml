@@ -1,0 +1,126 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: omni-gateway-alerts
+  namespace: omni-gateway
+  labels:
+    release: prometheus
+spec:
+  groups:
+    # =========================================================================
+    # Group 1: Telco SMPP Bind Availability & Sliding Window Saturation
+    # =========================================================================
+    - name: gateway.smpp.binds
+      interval: 15s
+      rules:
+        - alert: SmppSingleBindDisconnected
+          expr: |
+            min by (carrier, bind_id) (gateway_smpp_bind_up) == 0
+          for: 30s
+          labels:
+            severity: warning
+            channel: sms
+          annotations:
+            summary: "SMPP bind {{ $labels.bind_id }} ({{ $labels.carrier }}) is DOWN"
+            description: "All pods report bind {{ $labels.bind_id }} disconnected from {{ $labels.carrier }} for >30s. Check VPN tunnel, IP whitelist, or system_id credentials."
+
+        - alert: SmppCarrierTotalOutage
+          expr: |
+            sum by (carrier) (max by (carrier, bind_id) (gateway_smpp_bind_up)) == 0
+          for: 15s
+          labels:
+            severity: critical
+            channel: sms
+          annotations:
+            summary: "CRITICAL: Zero active SMPP binds for carrier {{ $labels.carrier }}"
+            description: "100% of SMPP transceiver binds for {{ $labels.carrier }} are offline. Transactional OTP traffic for {{ $labels.carrier }} is stalled."
+
+        - alert: SmppWindowSaturationHigh
+          expr: |
+            avg by (carrier, bind_id) (gateway_smpp_window_utilization_ratio) > 0.85
+          for: 1m
+          labels:
+            severity: warning
+            channel: sms
+          annotations:
+            summary: "SMPP sliding window >85% full on {{ $labels.bind_id }} ({{ $labels.carrier }})"
+            description: "Carrier {{ $labels.carrier }} is slow to return submit_sm_resp ACKs, filling the in-flight window and causing backpressure."
+
+    # =========================================================================
+    # Group 2: Carrier Throttling (ESME_RTHROTTLED / 0x58) & Rejections
+    # =========================================================================
+    - name: gateway.smpp.throttling
+      interval: 15s
+      rules:
+        - alert: SmppEsmeThrottledSpike
+          expr: |
+            (
+              sum by (carrier, bind_id) (rate(gateway_smpp_submit_resp_total{status="0x58"}[1m]))
+              /
+              clamp_min(sum by (carrier, bind_id) (rate(gateway_smpp_submit_resp_total[1m])), 1)
+            ) > 0.02
+          for: 30s
+          labels:
+            severity: warning
+            channel: sms
+          annotations:
+            summary: "ESME_RTHROTTLED (0x58) >2% on {{ $labels.bind_id }} ({{ $labels.carrier }})"
+            description: "{{ $labels.carrier }} is rejecting {{ $value | humanizePercentage }} of submits with 0x58. Lower maxTps for {{ $labels.bind_id }} in carrier_binds."
+
+        - alert: SmppNonZeroRejectionRateHigh
+          expr: |
+            (
+              sum by (carrier) (rate(gateway_smpp_submit_resp_total{status!="0x0"}[2m]))
+              /
+              clamp_min(sum by (carrier) (rate(gateway_smpp_submit_resp_total[2m])), 1)
+            ) > 0.05
+          for: 1m
+          labels:
+            severity: critical
+            channel: sms
+          annotations:
+            summary: "SMPP rejection rate >5% on {{ $labels.carrier }}"
+            description: "More than 5% of submit_sm PDUs to {{ $labels.carrier }} returned non-OK statuses (check Sender ID whitelisting or DND blocks)."
+
+    # =========================================================================
+    # Group 3: Kafka Consumer Lag & KEDA Scaling Health
+    # =========================================================================
+    - name: gateway.kafka.lag
+      interval: 15s
+      rules:
+        - alert: KafkaTransactionalLagCritical
+          expr: |
+            sum by (consumergroup, topic) (
+              kafka_consumergroup_lag{topic=~"sms\\.tx\\..*|email\\.tx\\.high"}
+            ) > 15000
+          for: 1m
+          labels:
+            severity: critical
+            channel: omni
+          annotations:
+            summary: "Transactional queue backlog >15,000 on {{ $labels.topic }}"
+            description: "Consumer group {{ $labels.consumergroup }} has {{ $value }} unconsumed OTP/transactional messages on {{ $labels.topic }} (>1s SLA breach)."
+
+        - alert: KafkaConsumerLagGrowingContinuously
+          expr: |
+            deriv(
+              sum by (consumergroup, topic) (kafka_consumergroup_lag)[5m:15s]
+            ) > 100
+          for: 3m
+          labels:
+            severity: warning
+            channel: omni
+          annotations:
+            summary: "Kafka lag growing continuously on {{ $labels.topic }}"
+            description: "Lag on {{ $labels.topic }} ({{ $labels.consumergroup }}) is growing at {{ $value | printf \"%.0f\" }} msgs/sec. Workers cannot keep pace with ingestion."
+
+        - alert: KafkaPartitionConsumerMissing
+          expr: |
+            kafka_consumergroup_members{consumergroup=~"cg-smpp-workers|cg-email-workers|cg-dlr-dispatcher"} == 0
+          for: 30s
+          labels:
+            severity: critical
+            channel: omni
+          annotations:
+            summary: "Zero active consumers in group {{ $labels.consumergroup }}"
+            description: "Consumer group {{ $labels.consumergroup }} has 0 active members. Check worker pod crashes or KEDA scaler errors."
