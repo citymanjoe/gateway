@@ -11,7 +11,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.TestRestTemplate;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -45,11 +46,12 @@ import static org.awaitility.Awaitility.await;
 
 @Testcontainers
 @ActiveProfiles("test")
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class GatewayEndToEndIntegrationTest {
 
     @Container
-    static PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:16-alpine")
+    static PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:16-alpine")
             .withDatabaseName("gateway_control")
             .withUsername("gateway_user")
             .withPassword("secret");
@@ -182,7 +184,7 @@ class GatewayEndToEndIntegrationTest {
         headers.setContentType(MediaType.APPLICATION_JSON);
         headers.set("X-Tenant-Id", tenantId.toString());
 
-        ResponseEntity resp = restTemplate.postForEntity(
+        ResponseEntity<Map> resp = restTemplate.postForEntity(
                 "/api/v1/messages/batch",
                 new HttpEntity<>(payload, headers),
                 Map.class

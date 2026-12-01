@@ -19,7 +19,7 @@ public class ClickHouseBatchSink {
     private static final int MAX_BUFFER_SIZE = 200_000;
     private static final int BATCH_SIZE = 10_000;
 
-    @Value("${gateway.clickhouse.url}")
+    @Value("${app.clickhouse.datasource.url}")
     private String clickHouseUrl;
 
     private final BlockingQueue<TelemetryEvent> buffer = new LinkedBlockingQueue<>(MAX_BUFFER_SIZE);
@@ -57,10 +57,10 @@ public class ClickHouseBatchSink {
         buffer.drainTo(batch, BATCH_SIZE);
 
         String sql = """
-            INSERT INTO gateway_telemetry.message_events
+            INSERT INTO message_events
             (event_time, tenant_id, batch_id, message_id, channel, traffic_type,
              carrier, recipient_raw, sender_id, status, carrier_msg_id, error_code, latency_ms, segments)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) 
             """;
 
         try (Connection conn = DriverManager.getConnection(clickHouseUrl);

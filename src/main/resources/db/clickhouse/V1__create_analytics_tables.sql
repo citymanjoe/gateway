@@ -1,7 +1,5 @@
-CREATE DATABASE IF NOT EXISTS gateway_telemetry;
-
 -- 1. Append-Only Message Events Table
-CREATE TABLE gateway_telemetry.message_events
+CREATE TABLE message_events
 (
     event_date      Date DEFAULT toDate(event_time),
     event_time      DateTime64(3, 'UTC'),
@@ -27,7 +25,7 @@ TTL event_date + INTERVAL 90 DAY DELETE
 SETTINGS index_granularity = 8192;
 
 -- 2. Materialized View for Real-Time Aggregated Analytics (Dashboard & SLA monitoring)
-CREATE MATERIALIZED VIEW gateway_telemetry.hourly_carrier_stats
+CREATE MATERIALIZED VIEW hourly_carrier_stats
 ENGINE = SummingMergeTree()
 PARTITION BY toYYYYMM(hour_bucket)
 ORDER BY (tenant_id, channel, carrier, status, hour_bucket)
@@ -40,5 +38,5 @@ AS SELECT
               count() AS total_events,
               sum(segments) AS total_segments,
               sum(latency_ms) AS total_latency_ms
-   FROM gateway_telemetry.message_events
+   FROM message_events
    GROUP BY hour_bucket, tenant_id, channel, carrier, status;

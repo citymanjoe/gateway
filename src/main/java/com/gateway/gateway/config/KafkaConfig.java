@@ -1,9 +1,9 @@
 package com.gateway.gateway.config;
 
 import org.apache.kafka.clients.admin.NewTopic;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.config.TopicBuilder;
 import org.springframework.kafka.core.ConsumerFactory;
@@ -14,7 +14,7 @@ public class KafkaConfig {
 
     private final int topicReplicas;
 
-    public KafkaConfig(@Value("${gateway.kafka.topic-replicas:3}") int topicReplicas) {
+    public KafkaConfig(@Value("${gateway.kafka.topic-replicas:1}") int topicReplicas) {
         this.topicReplicas = topicReplicas;
     }
 

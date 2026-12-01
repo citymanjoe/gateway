@@ -24,9 +24,17 @@ spring:
       mail.smtp.starttls.enable: false
       mail.smtp.connectiontimeout: 2000
       mail.smtp.timeout: 2000
-
-gateway:
-  clickhouse:
-    url: ${CLICKHOUSE_URL:jdbc:ch://localhost:8123/gateway_telemetry}
   smpp:
     enabled: ${SMPP_ENABLED:false}
+
+app:
+  clickhouse:
+    datasource:
+      url: ${CLICKHOUSE_URL:jdbc:clickhouse://localhost:8123/analytics}
+      username: ${CLICKHOUSE_USERNAME:default}
+      password: ${CLICKHOUSE_PASSWORD:clickhouse_pass}
+      driver-class-name: com.clickhouse.jdbc.ClickHouseDriver
+      hikari:
+        maximum-pool-size: ${CLICKHOUSE_POOL_MAX_SIZE:10}
+        minimum-idle: ${CLICKHOUSE_POOL_MIN_IDLE:1}
+        connection-timeout: 5000

@@ -1,6 +1,7 @@
 package com.gateway.gateway;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.gateway.gateway.retry.RetryDlqProcessor;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.gateway.gateway.config.KafkaConfig;
 import com.gateway.gateway.model.MessageEvent;

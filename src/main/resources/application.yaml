@@ -10,6 +10,20 @@ spring:
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/gateway}
     username: ${DB_USERNAME:postgres}
-    password: ${PG_PASSWORD:postgres}
+    password: ${PG_PASSWORD:AdminNk@Tbaadm$#397}
+    driver-class-name: org.postgresql.Driver
     hikari:
       maximum-pool-size: ${DB_POOL_MAX_SIZE:20}
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+
+logging:
+  file:
+    name: logs/application.log
+
+app:
+  kafka:
+    topic:
+      replicas: 1

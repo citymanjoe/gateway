@@ -1,3 +1,5 @@
+import org.springframework.boot.gradle.plugin.SpringBootPlugin
+
 plugins {
     id 'java'
     id 'org.springframework.boot' version '4.2.0'
@@ -24,28 +26,38 @@ ext {
 }
 
 dependencies {
+    implementation("org.springframework.boot:spring-boot-starter")
     implementation 'org.springframework.boot:spring-boot-starter-web'
     implementation 'org.springframework.boot:spring-boot-starter-kafka'
     implementation 'org.springframework.boot:spring-boot-starter-data-redis'
     implementation 'org.springframework.boot:spring-boot-starter-jdbc'
     implementation 'org.springframework.boot:spring-boot-starter-mail'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
     implementation 'org.springframework.boot:spring-boot-starter-validation'
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
     implementation 'org.springframework.boot:spring-boot-starter-aspectj'
     implementation 'com.fasterxml.jackson.core:jackson-databind'
     implementation 'io.github.resilience4j:resilience4j-spring-boot4:2.4.0'
-    implementation 'com.clickhouse:clickhouse-jdbc:0.11.2'
-    implementation 'org.postgresql:postgresql'
     implementation 'org.flywaydb:flyway-database-postgresql'
+    implementation("org.springframework.boot:spring-boot-starter-flyway")
+    runtimeOnly 'org.postgresql:postgresql'
+
+    // Kafka client
+    implementation('org.apache.kafka:kafka-clients:4.4.0')
+
+    // ClickHouse JDBC driver & Flyway ClickHouse support
+    implementation("com.clickhouse:clickhouse-jdbc:0.11.2")
+    implementation("org.flywaydb:flyway-database-clickhouse:10.26.3")
 
     compileOnly 'org.projectlombok:lombok'
     developmentOnly 'org.springframework.boot:spring-boot-devtools'
     developmentOnly 'org.springframework.boot:spring-boot-docker-compose'
-    runtimeOnly 'org.postgresql:postgresql'
     annotationProcessor 'org.projectlombok:lombok'
     annotationProcessor 'org.springframework.boot:spring-boot-configuration-processor'
 
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.springframework.boot:spring-boot-resttestclient'
+    testImplementation 'com.fasterxml.jackson.datatype:jackson-datatype-jsr310'
     testImplementation 'org.springframework.kafka:spring-kafka-test'
     testImplementation platform("org.testcontainers:testcontainers-bom:${testcontainersVersion}")
     testImplementation 'org.testcontainers:testcontainers'
@@ -59,7 +71,7 @@ dependencies {
 
 dependencyManagement {
     imports {
-        mavenBom org.springframework.boot.gradle.plugin.SpringBootPlugin.BOM_COORDINATES
+        mavenBom SpringBootPlugin.BOM_COORDINATES
     }
 }
 

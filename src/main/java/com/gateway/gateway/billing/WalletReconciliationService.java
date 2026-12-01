@@ -1,7 +1,9 @@
 package com.gateway.gateway.billing;
 
+import io.lettuce.core.RedisBusyException;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.NestedExceptionUtils;
 import org.springframework.data.redis.connection.stream.*;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -45,8 +47,13 @@ public class WalletReconciliationService {
             redis.opsForStream().createGroup(
                     STREAM_KEY, ReadOffset.latest(), CONSUMER_GROUP);
         } catch (Exception ex) {
-            // Consumer group may already exist; surface other initialization failures.
-            if (!String.valueOf(ex.getMessage()).toLowerCase(Locale.ROOT).contains("busygroup")) {
+            Throwable root = NestedExceptionUtils.getMostSpecificCause(ex);
+            boolean alreadyExists = root instanceof RedisBusyException
+                    || String.valueOf(root.getMessage()).toLowerCase(Locale.ROOT).contains("busygroup");
+
+            if (alreadyExists) {
+                log.debug("Redis stream consumer group {} already exists; skipping initialization", CONSUMER_GROUP);
+            } else {
                 log.error("Failed to initialize Redis stream consumer group {}", CONSUMER_GROUP, ex);
             }
         }
@@ -80,6 +87,13 @@ public class WalletReconciliationService {
 
         for (MapRecord<String, Object, Object> record : records) {
             Map<Object, Object> body = record.getValue();
+
+            // Acknowledge and skip inert bootstrap seed records if encountered
+            if ("true".equals(String.valueOf(body.get("bootstrap")))) {
+                ackIds.add(record.getId());
+                continue;
+            }
+
             long deltaMicros = Long.parseLong(body.get("deltaMicros").toString());
             BigDecimal deltaAmount = BigDecimal.valueOf(deltaMicros)
                     .divide(MICROS_DIVISOR, 4, RoundingMode.HALF_UP);
@@ -94,14 +108,18 @@ public class WalletReconciliationService {
             ackIds.add(record.getId());
         }
 
-        jdbcTemplate.batchUpdate(insertSql, batchArgs);
+        if (!batchArgs.isEmpty()) {
+            jdbcTemplate.batchUpdate(insertSql, batchArgs);
+        }
 
         // Acknowledge only after PostgreSQL batchUpdate succeeds. Stream retention should
         // be handled separately; trimming here can delete entries still pending for another
         // consumer and make recovery impossible.
         redis.opsForStream().acknowledge(STREAM_KEY, CONSUMER_GROUP, ackIds.toArray(new RecordId[0]));
 
-        log.debug("Reconciled {} wallet ledger entries to PostgreSQL", records.size());
+        if (!batchArgs.isEmpty()) {
+            log.debug("Reconciled {} wallet ledger entries to PostgreSQL", batchArgs.size());
+        }
     }
 
     /**
