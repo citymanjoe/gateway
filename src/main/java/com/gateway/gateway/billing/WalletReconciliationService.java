@@ -36,9 +36,19 @@ public class WalletReconciliationService {
     @PostConstruct
     public void initStreamGroup() {
         try {
-            redis.opsForStream().createGroup(STREAM_KEY, ReadOffset.from("0-0"), CONSUMER_GROUP);
-        } catch (Exception ignored) {
-            // Consumer group already exists
+            Long size = redis.opsForStream().size(STREAM_KEY);
+            if (size == null || size == 0) {
+                // Redis cannot create a consumer group on a non-existent stream.
+                // Seed an inert entry, then start the group after it.
+                redis.opsForStream().add(STREAM_KEY, Map.of("bootstrap", "true"));
+            }
+            redis.opsForStream().createGroup(
+                    STREAM_KEY, ReadOffset.latest(), CONSUMER_GROUP);
+        } catch (Exception ex) {
+            // Consumer group may already exist; surface other initialization failures.
+            if (!String.valueOf(ex.getMessage()).toLowerCase(Locale.ROOT).contains("busygroup")) {
+                log.error("Failed to initialize Redis stream consumer group {}", CONSUMER_GROUP, ex);
+            }
         }
     }
 
@@ -86,9 +96,10 @@ public class WalletReconciliationService {
 
         jdbcTemplate.batchUpdate(insertSql, batchArgs);
 
-        // Acknowledge and trim processed stream entries to cap Redis RAM usage
+        // Acknowledge only after PostgreSQL batchUpdate succeeds. Stream retention should
+        // be handled separately; trimming here can delete entries still pending for another
+        // consumer and make recovery impossible.
         redis.opsForStream().acknowledge(STREAM_KEY, CONSUMER_GROUP, ackIds.toArray(new RecordId[0]));
-        redis.opsForStream().trim(STREAM_KEY, 100_000, true);
 
         log.debug("Reconciled {} wallet ledger entries to PostgreSQL", records.size());
     }
@@ -99,9 +110,9 @@ public class WalletReconciliationService {
      */
     @Scheduled(fixedRate = 300_000)
     public void auditBalanceDrift() {
-        // Skip audit if un-synced events are still queued in the stream
-        Long pending = redis.opsForStream().size(STREAM_KEY);
-        if (pending != null && pending > 0) {
+        // Skip the audit while the consumer group still has pending entries.
+        PendingMessagesSummary pending = redis.opsForStream().pending(STREAM_KEY, CONSUMER_GROUP);
+        if (pending != null && pending.getTotalPendingMessages() > 0) {
             return;
         }
 

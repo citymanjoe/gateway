@@ -6,6 +6,7 @@ import org.springframework.stereotype.Service;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -14,28 +15,45 @@ public class HotPathRedisService {
 
     private final StringRedisTemplate redis;
 
-    // Lua 1: Atomic Wallet Deduction (prevents negative balances under 35k RPS concurrency)
-    private static final DefaultRedisScript<Long> DEDUCT_WALLET_SCRIPT = new DefaultRedisScript<>("""
-        local bal = tonumber(redis.call('GET', KEYS[1]) or '0')
-        local cost = tonumber(ARGV[1])
-        if bal < cost then
+    // Atomic wallet mutation + ledger event. A single Lua transaction keeps the
+    // hot-path balance and the reconciliation stream consistent.
+    private static final DefaultRedisScript<Long> APPLY_WALLET_DELTA_SCRIPT = new DefaultRedisScript<>("""
+        local key = KEYS[1]
+        local stream = KEYS[2]
+        local current = tonumber(redis.call('GET', key) or '0')
+        local delta = tonumber(ARGV[1])
+        local next = current + delta
+
+        if next < 0 then
             return -1
         end
-        return redis.call('DECRBY', KEYS[1], cost)
+
+        redis.call('SET', key, next)
+        redis.call('XADD', stream, '*',
+            'tenantId', ARGV[2],
+            'batchId', ARGV[3],
+            'deltaMicros', ARGV[1],
+            'reason', ARGV[4],
+            'timestamp', ARGV[5])
+        return next
         """, Long.class);
 
-    // Lua 2: Sliding-Second Token Bucket per SMPP Bind
+    // Rolling one-second TPS window per SMPP bind.
     private static final DefaultRedisScript<Long> ACQUIRE_TPS_SCRIPT = new DefaultRedisScript<>("""
         local key = KEYS[1]
-        local limit = tonumber(ARGV[1])
-        local current = tonumber(redis.call('GET', key) or '0')
+        local now = tonumber(ARGV[1])
+        local limit = tonumber(ARGV[2])
+        local member = ARGV[3]
+
+        redis.call('ZREMRANGEBYSCORE', key, 0, now - 1000)
+        local current = redis.call('ZCARD', key)
+
         if current >= limit then
             return 0
         end
-        local nextVal = redis.call('INCR', key)
-        if nextVal == 1 then
-            redis.call('EXPIRE', key, 2)
-        end
+
+        redis.call('ZADD', key, now, member)
+        redis.call('EXPIRE', key, 2)
         return 1
         """, Long.class);
 
@@ -49,16 +67,48 @@ public class HotPathRedisService {
         Boolean acquired = redis.opsForValue().setIfAbsent(key, "1", Duration.ofHours(24));
         return Boolean.TRUE.equals(acquired);
     }
+    /**
+     * Releases a claim when Kafka rejected the message after the HTTP request
+     * was accepted. Successful claims remain for the full idempotency TTL.
+     */
+    public void releaseIdempotency(UUID tenantId, String clientMsgId) {
+        redis.delete("dedup:" + tenantId + ":" + clientMsgId);
+    }
 
-    // 2. Atomic Quota Deduction (in micro-currency units, e.g., 10000 = 1.00)
+
+    // 2. Atomic wallet mutation (in micro-currency units, e.g. 10,000 = 1.00 NGN)
     public boolean deductBalance(UUID tenantId, long microCost) {
-        String key = "wallet:bal:" + tenantId;
-        Long remaining = redis.execute(DEDUCT_WALLET_SCRIPT, Collections.singletonList(key), String.valueOf(microCost));
-        return remaining >= 0;
+        return applyWalletDelta(tenantId, null, -microCost, "BATCH_DEDUCTION");
+    }
+
+    public boolean deductBalance(UUID tenantId, UUID batchId, long microCost) {
+        return applyWalletDelta(tenantId, batchId, -microCost, "BATCH_DEDUCTION");
     }
 
     public void refundBalance(UUID tenantId, long microCost) {
-        redis.opsForValue().increment("wallet:bal:" + tenantId, microCost);
+        refundBalance(tenantId, null, microCost, "REFUND");
+    }
+
+    public void refundBalance(UUID tenantId, UUID batchId, long microCost, String reason) {
+        if (!applyWalletDelta(tenantId, batchId, microCost, reason)) {
+            throw new IllegalStateException("Wallet mutation failed for tenant " + tenantId);
+        }
+    }
+
+    private boolean applyWalletDelta(UUID tenantId, UUID batchId, long deltaMicros, String reason) {
+        String balanceKey = "wallet:bal:" + tenantId;
+        String batchIdValue = batchId == null ? "" : batchId.toString();
+
+        Long result = redis.execute(
+                APPLY_WALLET_DELTA_SCRIPT,
+                List.of(balanceKey, "wallet:ledger:stream"),
+                String.valueOf(deltaMicros),
+                tenantId.toString(),
+                batchIdValue,
+                reason,
+                Instant.now().toString()
+        );
+        return result != null && result >= 0;
     }
 
     // 3. MNP & Prefix Carrier Resolution (MTN, GLO, AIRTEL)
@@ -69,14 +119,26 @@ public class HotPathRedisService {
             return portedCarrier.toString();
         }
         // Fallback to Nigerian MSISDN prefix table
-        if (msisdn.startsWith("234803") || msisdn.startsWith("234806") || msisdn.startsWith("234703") || msisdn.startsWith("234810")) {
+        if (msisdn.startsWith("234803") || msisdn.startsWith("234806")
+                || msisdn.startsWith("234703") || msisdn.startsWith("234706")
+                || msisdn.startsWith("234810") || msisdn.startsWith("234813")
+                || msisdn.startsWith("234814") || msisdn.startsWith("234816")
+                || msisdn.startsWith("234903") || msisdn.startsWith("234906")) {
             return "MTN";
-        } else if (msisdn.startsWith("234805") || msisdn.startsWith("234807") || msisdn.startsWith("234811") || msisdn.startsWith("234905")) {
+        } else if (msisdn.startsWith("234805") || msisdn.startsWith("234807")
+                || msisdn.startsWith("234811") || msisdn.startsWith("234815")
+                || msisdn.startsWith("234905")) {
             return "GLO";
-        } else if (msisdn.startsWith("234802") || msisdn.startsWith("234808") || msisdn.startsWith("234708") || msisdn.startsWith("234812")) {
+        } else if (msisdn.startsWith("234802") || msisdn.startsWith("234808")
+                || msisdn.startsWith("234708") || msisdn.startsWith("234701")
+                || msisdn.startsWith("234812") || msisdn.startsWith("234901")) {
             return "AIRTEL";
+        } else if (msisdn.startsWith("234809") || msisdn.startsWith("234817")
+                || msisdn.startsWith("234818") || msisdn.startsWith("234908")
+                || msisdn.startsWith("234909")) {
+            return "9MOBILE";
         }
-        return "MTN"; // Default aggregator route
+        return "MTN"; // Preserve the existing default aggregator route
     }
 
     // 4. DND Registry Check (NCC Compliance for Promotional SMS)
@@ -87,9 +149,17 @@ public class HotPathRedisService {
 
     // 5. SMPP Per-Bind TPS Limiter
     public boolean acquireBindTps(String bindId, int maxTps) {
-        String key = "rl:bind:" + bindId + ":" + Instant.now().getEpochSecond();
-        Long allowed = redis.execute(ACQUIRE_TPS_SCRIPT, Collections.singletonList(key), String.valueOf(maxTps));
-        return allowed == 1L;
+        long now = System.currentTimeMillis();
+        String key = "rl:bind:" + bindId;
+        String member = now + ":" + UUID.randomUUID();
+        Long allowed = redis.execute(
+                ACQUIRE_TPS_SCRIPT,
+                Collections.singletonList(key),
+                String.valueOf(now),
+                String.valueOf(maxTps),
+                member
+        );
+        return Long.valueOf(1L).equals(allowed);
     }
 
     // 6. Store & Retrieve DLR Correlation Metadata (72h TTL)

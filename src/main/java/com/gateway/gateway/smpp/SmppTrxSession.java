@@ -1,6 +1,7 @@
 package com.gateway.gateway.smpp;
 
 import com.gateway.gateway.model.MessageEvent;
+import com.gateway.gateway.metrics.SmppMetricsRecorder;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.*;
@@ -28,20 +29,34 @@ public class SmppTrxSession {
     private final ConcurrentHashMap<Integer, InFlightEntry> inflightMap = new ConcurrentHashMap<>();
     private final BlockingQueue<byte[]> outboundQueue;
     private final AtomicInteger sequenceGen = new AtomicInteger(1);
+    private final AtomicInteger inflightCount = new AtomicInteger(0);
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2);
 
     private final BiConsumer<SmppTrxSession, SubmitAck> onSubmitAck;
     private final BiConsumer<String, byte[]> onDeliverSm;
+    private final SmppMetricsRecorder metricsRecorder;
 
     public SmppTrxSession(BindSpec spec,
                           BiConsumer<SmppTrxSession, SubmitAck> onSubmitAck,
                           BiConsumer<String, byte[]> onDeliverSm) {
+        this(spec, onSubmitAck, onDeliverSm, null);
+    }
+
+    public SmppTrxSession(BindSpec spec,
+                          BiConsumer<SmppTrxSession, SubmitAck> onSubmitAck,
+                          BiConsumer<String, byte[]> onDeliverSm,
+                          SmppMetricsRecorder metricsRecorder) {
         this.spec = spec;
         this.windowSemaphore = new Semaphore(spec.windowSize());
-        this.outboundQueue = new LinkedBlockingQueue<>(spec.windowSize() * 4);
+        this.outboundQueue = new LinkedBlockingQueue<>(Math.max(spec.windowSize() * 4, 16));
         this.onSubmitAck = onSubmitAck;
         this.onDeliverSm = onDeliverSm;
+        this.metricsRecorder = metricsRecorder;
+        if (metricsRecorder != null) {
+            metricsRecorder.registerBindGauges(
+                    spec.carrier(), spec.bindId(), connected, inflightCount, spec.windowSize());
+        }
     }
 
     public void start() {
@@ -152,6 +167,7 @@ public class SmppTrxSession {
         ScheduledFuture<?> timeoutTask = scheduler.schedule(() -> {
             InFlightEntry expired = inflightMap.remove(seq);
             if (expired != null) {
+                inflightCount.decrementAndGet();
                 windowSemaphore.release();
                 onSubmitAck.accept(this, new SubmitAck(
                         expired.event(), spec.bindId(), spec.carrier(),
@@ -162,6 +178,7 @@ public class SmppTrxSession {
         }, 10, TimeUnit.SECONDS);
 
         inflightMap.put(seq, new InFlightEntry(event, now, timeoutTask));
+        inflightCount.incrementAndGet();
 
         try {
             byte[] body = SmppPduCodec.encodeSubmitSmBody(event.senderId(), event.recipient(), event.body());
@@ -172,6 +189,7 @@ public class SmppTrxSession {
             return true;
         } catch (Exception e) {
             if (inflightMap.remove(seq) != null) {
+                inflightCount.decrementAndGet();
                 timeoutTask.cancel(false);
                 windowSemaphore.release();
             }
@@ -184,6 +202,7 @@ public class SmppTrxSession {
             case SmppPduCodec.CMD_SUBMIT_SM_RESP -> {
                 InFlightEntry entry = inflightMap.remove(pdu.sequenceNumber());
                 if (entry != null) {
+                    inflightCount.decrementAndGet();
                     entry.timeoutTask().cancel(false);
                     windowSemaphore.release(); // Free slot immediately
 
@@ -191,10 +210,13 @@ public class SmppTrxSession {
                             ? SmppPduCodec.readCString(pdu.body(), 0)
                             : "";
 
+                    long latencyMs = Instant.now().toEpochMilli() - entry.sentAtMillis();
+                    if (metricsRecorder != null) {
+                        metricsRecorder.recordSubmitResp(spec.carrier(), spec.bindId(), pdu.commandStatus(), latencyMs);
+                    }
                     onSubmitAck.accept(this, new SubmitAck(
                             entry.event(), spec.bindId(), spec.carrier(),
-                            carrierMsgId, pdu.commandStatus(),
-                            Instant.now().toEpochMilli() - entry.sentAtMillis(), null
+                            carrierMsgId, pdu.commandStatus(), latencyMs, null
                     ));
                 }
             }
@@ -215,6 +237,7 @@ public class SmppTrxSession {
     private void drainInflightOnFailure(Throwable cause) {
         inflightMap.forEach((seq, entry) -> {
             if (inflightMap.remove(seq) != null) {
+                inflightCount.decrementAndGet();
                 entry.timeoutTask().cancel(false);
                 windowSemaphore.release();
                 onSubmitAck.accept(this, new SubmitAck(

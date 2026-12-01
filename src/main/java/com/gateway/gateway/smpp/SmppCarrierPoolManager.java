@@ -3,11 +3,13 @@ package com.gateway.gateway.smpp;
 import com.gateway.gateway.config.KafkaConfig;
 import com.gateway.gateway.model.MessageEvent;
 import com.gateway.gateway.model.TelemetryEvent;
+import com.gateway.gateway.metrics.SmppMetricsRecorder;
 import com.gateway.gateway.redis.HotPathRedisService;
 import com.gateway.gateway.telemetry.ClickHouseBatchSink;
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -21,12 +23,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 @Slf4j
 @Component
+@ConditionalOnProperty(prefix = "gateway.smpp", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class SmppCarrierPoolManager {
 
     private final HotPathRedisService redisService;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final ClickHouseBatchSink telemetrySink;
     private final SmppProperties smppProperties;
+    private final SmppMetricsRecorder metricsRecorder;
 
     private final Map<String, List<SmppTrxSession>> poolsByCarrier = new ConcurrentHashMap<>();
     private final Map<String, AtomicInteger> rrCounters = new ConcurrentHashMap<>();
@@ -42,19 +46,21 @@ public class SmppCarrierPoolManager {
     public SmppCarrierPoolManager(HotPathRedisService redisService,
                                   KafkaTemplate<String, Object> kafkaTemplate,
                                   ClickHouseBatchSink telemetrySink,
-                                  SmppProperties smppProperties) {
+                                  SmppProperties smppProperties,
+                                  SmppMetricsRecorder metricsRecorder) {
         this.redisService = redisService;
         this.kafkaTemplate = kafkaTemplate;
         this.telemetrySink = telemetrySink;
         this.smppProperties = smppProperties;
+        this.metricsRecorder = metricsRecorder;
     }
 
     @PostConstruct
     public void initBinds() {
         for (SmppTrxSession.BindSpec spec : smppProperties.getBinds()) {
-            SmppTrxSession session = new SmppTrxSession(spec, this::handleSubmitAck, this::handleDeliverSm);
+            SmppTrxSession session = new SmppTrxSession(spec, this::handleSubmitAck, this::handleDeliverSm, metricsRecorder);
             session.start();
-            poolsByCarrier.computeIfAbsent(spec.carrier(), k -> new ArrayList<>()).add(session);
+            poolsByCarrier.computeIfAbsent(spec.carrier(), k -> new java.util.concurrent.CopyOnWriteArrayList<>()).add(session);
             rrCounters.putIfAbsent(spec.carrier(), new AtomicInteger(0));
         }
     }
@@ -64,6 +70,7 @@ public class SmppCarrierPoolManager {
                     KafkaConfig.TOPIC_SMS_TX_MTN,
                     KafkaConfig.TOPIC_SMS_TX_GLO,
                     KafkaConfig.TOPIC_SMS_TX_AIRTEL,
+                    KafkaConfig.TOPIC_SMS_TX_9MOBILE,
                     KafkaConfig.TOPIC_SMS_PROMO
             },
             groupId = "cg-smpp-workers",
@@ -131,6 +138,7 @@ public class SmppCarrierPoolManager {
                 "tenantId", ev.tenantId().toString(),
                 "batchId", ev.batchId().toString(),
                 "messageId", ev.messageId().toString(),
+                "trafficType", ev.trafficType(),
                 "recipient", ev.recipient(),
                 "senderId", ev.senderId(),
                 "webhookUrl", ev.webhookUrl() != null ? ev.webhookUrl() : ""

@@ -112,9 +112,18 @@ public class RetryDlqProcessor {
                         ? event.recipient()
                         : event.batchId().toString();
 
-                kafkaTemplate.send(targetTopic, partitionKey, event);
+                kafkaTemplate.send(targetTopic, partitionKey, event)
+                        .whenComplete((result, error) -> {
+                            if (error != null) {
+                                // The ZSET item was already claimed. Reinsert it so a transient
+                                // Kafka outage does not silently lose the retry.
+                                redis.opsForZSet().add(RETRY_ZSET_KEY, payload, Instant.now().toEpochMilli() + 1_000);
+                                log.error("Retry publish failed for message {}", event.messageId(), error);
+                            }
+                        });
             } catch (Exception e) {
-                log.error("Error re-dispatching scheduled retry payload", e);
+                redis.opsForZSet().add(RETRY_ZSET_KEY, payload, Instant.now().toEpochMilli() + 1_000);
+                log.error("Error re-dispatching scheduled retry payload; rescheduled", e);
             }
         }
     }
@@ -124,7 +133,7 @@ public class RetryDlqProcessor {
      */
     private void handlePermanentFailure(MessageEvent event) {
         long refundMicros = "SMS".equals(event.channel()) ? 40_000L : 5_000L;
-        redisService.refundBalance(event.tenantId(), refundMicros);
+        redisService.refundBalance(event.tenantId(), event.batchId(), refundMicros, "MAX_RETRIES_REFUND");
 
         telemetrySink.record(new TelemetryEvent(
                 Instant.now(), event.tenantId(), event.batchId(), event.messageId(),

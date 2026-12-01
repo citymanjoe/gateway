@@ -1,89 +1,15 @@
 spring:
+  profiles:
+    default: local
   application:
     name: gateway
   threads:
     virtual:
-      enabled: true # Enables Java 21 Virtual Threads across Tomcat & @Async
+      enabled: true
 
   datasource:
-    url: jdbc:postgresql://localhost:5432/gateway
-    username: postgres
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/gateway}
+    username: ${DB_USERNAME:postgres}
     password: ${PG_PASSWORD:postgres}
     hikari:
-      maximum-pool-size: 20
-
-  data:
-    redis:
-      cluster:
-        nodes:
-          - redis-node-1:6379
-          - redis-node-2:6379
-          - redis-node-3:6379
-        max-redirects: 3
-      lettuce:
-        pool:
-          max-active: 128
-          max-idle: 64
-
-  kafka:
-    bootstrap-servers: kafka-1:9092,kafka-2:9092,kafka-3:9092
-    producer:
-      acks: 1
-      compression-type: lz4
-      batch-size: 131072 # 128 KB
-      properties:
-        linger.ms: 10
-        buffer.memory: 134217728 # 128 MB
-    consumer:
-      max-poll-records: 500
-      enable-auto-commit: false
-      auto-offset-reset: earliest
-
-  mail:
-    host: email-smtp.eu-west-1.amazonaws.com
-    port: 587
-    username: ${SES_SMTP_USER}
-    password: ${SES_SMTP_PASS}
-    properties:
-      mail.smtp.auth: true
-      mail.smtp.starttls.enable: true
-      mail.smtp.connectiontimeout: 5000
-      mail.smtp.timeout: 5000
-
-gateway:
-  clickhouse:
-    url: jdbc:ch://clickhouse-cluster:8123/gateway_telemetry
-  smpp:
-    binds:
-      - bindId: mtn_ng_trx_01
-        carrier: MTN
-        host: 10.240.10.11
-        port: 2775
-        systemId: ${MTN_SYS_ID}
-        password: ${MTN_SYS_PASS}
-        maxTps: 500
-        windowSize: 100
-      - bindId: glo_ng_trx_01
-        carrier: GLO
-        host: 10.240.20.11
-        port: 2775
-        systemId: ${GLO_SYS_ID}
-        password: ${GLO_SYS_PASS}
-        maxTps: 400
-        windowSize: 80
-      - bindId: airtel_ng_trx_01
-        carrier: AIRTEL
-        host: 10.240.30.11
-        port: 2775
-        systemId: ${AIRTEL_SYS_ID}
-        password: ${AIRTEL_SYS_PASS}
-        maxTps: 500
-        windowSize: 100
-      - bindId: 9mobile_ng_trx_01
-        carrier: 9MOBILE
-        host: 10.240.40.11
-        port: 2775
-        systemId: ${9MOBILE_SYS_ID}
-        password: ${9MOBILE_SYS_PASS}
-        maxTps: 500
-        windowSize: 100
+      maximum-pool-size: ${DB_POOL_MAX_SIZE:20}

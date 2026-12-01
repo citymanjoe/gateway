@@ -19,6 +19,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
@@ -36,6 +37,8 @@ class IngestionControllerUnitTest {
     @BeforeEach
     void setUp() {
         controller = new IngestionController(redisService, kafkaTemplate, telemetrySink);
+        lenient().when(kafkaTemplate.send(anyString(), anyString(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
     }
 
     @Test
@@ -43,7 +46,7 @@ class IngestionControllerUnitTest {
         UUID tenantId = UUID.randomUUID();
         long unitCost = 40_000L; // 4.00 NGN per SMS
 
-        when(redisService.deductBalance(tenantId, unitCost * 3)).thenReturn(true);
+        when(redisService.deductBalance(eq(tenantId), any(UUID.class), eq(unitCost * 3))).thenReturn(true);
 
         // Item 1: Duplicate clientMsgId
         when(redisService.tryClaimIdempotency(tenantId, "msg-dup")).thenReturn(false);
@@ -72,7 +75,7 @@ class IngestionControllerUnitTest {
                 .containsEntry("skipped", 2);
 
         // Verify 2 skipped items (1 dup + 1 DND) were refunded
-        verify(redisService).refundBalance(tenantId, unitCost * 2);
+        verify(redisService).refundBalance(eq(tenantId), any(UUID.class), eq(unitCost * 2), eq("SKIPPED_REFUND"));
 
         // Verify only 1 message was produced to Kafka
         ArgumentCaptor<MessageEvent> eventCaptor = ArgumentCaptor.forClass(MessageEvent.class);
@@ -90,7 +93,7 @@ class IngestionControllerUnitTest {
     @Test
     void shouldReturn402PaymentRequiredWhenWalletBalanceInsufficient() {
         UUID tenantId = UUID.randomUUID();
-        when(redisService.deductBalance(eq(tenantId), anyLong())).thenReturn(false);
+        when(redisService.deductBalance(eq(tenantId), any(UUID.class), anyLong())).thenReturn(false);
 
         var request = new DispatchRequest(
                 "SMS", "TRANSACTIONAL", "BankOTP", null,

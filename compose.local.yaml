@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: gateway-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gateway
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - gateway-postgres-data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: gateway-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - gateway-redis-data:/data
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    container_name: gateway-clickhouse
+    restart: unless-stopped
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - gateway-clickhouse-data:/var/lib/clickhouse
+      - gateway-clickhouse-logs:/var/log/clickhouse-server
+      - ./docker/clickhouse/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+
+volumes:
+  gateway-postgres-data:
+  gateway-redis-data:
+  gateway-clickhouse-data:
+  gateway-clickhouse-logs:

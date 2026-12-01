@@ -1,0 +1,9 @@
+spring:
+  data:
+    redis:
+      cluster:
+        nodes: []
+      lettuce:
+        pool:
+          max-active: 32
+          max-idle: 16

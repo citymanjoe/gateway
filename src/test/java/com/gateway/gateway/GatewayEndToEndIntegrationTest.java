@@ -17,10 +17,11 @@ import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.context.ActiveProfiles;
 import org.testcontainers.clickhouse.ClickHouseContainer;
 import org.testcontainers.containers.GenericContainer;
-import org.testcontainers.containers.KafkaContainer;
-import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.kafka.ConfluentKafkaContainer;
+import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
@@ -43,6 +44,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 @Testcontainers
+@ActiveProfiles("test")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class GatewayEndToEndIntegrationTest {
 
@@ -53,7 +55,7 @@ class GatewayEndToEndIntegrationTest {
             .withPassword("secret");
 
     @Container
-    static KafkaContainer kafka = new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.1"));
+    static ConfluentKafkaContainer kafka = new ConfluentKafkaContainer("confluentinc/cp-kafka:7.6.1");
 
     @Container
     static GenericContainer<?> redis = new GenericContainer<>(DockerImageName.parse("redis:7.2-alpine"))
@@ -65,14 +67,19 @@ class GatewayEndToEndIntegrationTest {
     static ServerSocket mockMtnServer;
     static int mockMtnPort;
 
+    static {
+        try {
+            mockMtnServer = new ServerSocket(0);
+            mockMtnPort = mockMtnServer.getLocalPort();
+            startMockMtnServer();
+        } catch (Exception ex) {
+            throw new ExceptionInInitializerError(ex);
+        }
+    }
+
     @BeforeAll
     static void initInfrastructure() throws Exception {
-        // 1. Start embedded Mock MTN SMPP server before Spring context loads
-        mockMtnServer = new ServerSocket(0);
-        mockMtnPort = mockMtnServer.getLocalPort();
-        startMockMtnServer();
-
-        // 2. Initialize PostgreSQL schema
+        // Initialize PostgreSQL schema
         try (Connection conn = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
              var stmt = conn.createStatement()) {
             stmt.execute("""
@@ -126,6 +133,7 @@ class GatewayEndToEndIntegrationTest {
         registry.add("spring.datasource.password", postgres::getPassword);
 
         registry.add("spring.kafka.bootstrap-servers", kafka::getBootstrapServers);
+        registry.add("gateway.kafka.topic-replicas", () -> 1);
 
         // Configure single-node Redis for test environment
         registry.add("spring.data.redis.host", redis::getHost);
@@ -154,7 +162,7 @@ class GatewayEndToEndIntegrationTest {
     void fullSmsPipelineShouldDeductWalletDeliverViaSmppLogClickHouseAndSyncPostgres() throws Exception {
         UUID tenantId = UUID.randomUUID();
         long initialBalanceMicros = 1_000_000L; // 100.00 NGN
-        redisTemplate.opsForValue().set("wallet:bal:" + tenantId, String.valueOf(initialBalanceMicros));
+        hotPathRedisService.refundBalance(tenantId, null, initialBalanceMicros, "INITIAL_FUNDING");
 
         // Seed MNP ported override: 2348059998888 (normally GLO) ported to MTN
         redisTemplate.opsForHash().put("mnp:ported", "2348059998888", "MTN");
@@ -198,8 +206,7 @@ class GatewayEndToEndIntegrationTest {
             }
         });
 
-        // 3. Record ledger mutation and trigger PostgreSQL reconciliation
-        hotPathRedisService.recordLedgerDelta(tenantId, UUID.randomUUID(), -80_000L, "BATCH_DEDUCTION");
+        // 3. Reconcile the atomic wallet ledger stream to PostgreSQL
         reconciliationService.syncLedgerStreamToPostgres();
 
         BigDecimal syncedLedgerDelta = pgJdbcTemplate.queryForObject(
@@ -207,7 +214,7 @@ class GatewayEndToEndIntegrationTest {
                 BigDecimal.class,
                 tenantId.toString()
         );
-        assertThat(syncedLedgerDelta).isEqualByComparingTo(new BigDecimal("-8.0000"));
+        assertThat(syncedLedgerDelta).isEqualByComparingTo(new BigDecimal("92.0000"));
     }
 
     private static void startMockMtnServer() {

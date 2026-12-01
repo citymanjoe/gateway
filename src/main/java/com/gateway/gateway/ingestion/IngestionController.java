@@ -19,6 +19,9 @@ import java.util.*;
 @RequestMapping("/api/v1/messages")
 public class IngestionController {
 
+    private static final long SMS_UNIT_COST_MICROS = 40_000L;
+    private static final long EMAIL_UNIT_COST_MICROS = 5_000L;
+
     private final HotPathRedisService redisService;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final ClickHouseBatchSink telemetrySink;
@@ -32,16 +35,15 @@ public class IngestionController {
     }
 
     @PostMapping("/batch")
-    public ResponseEntity> ingestBatch(
+    public ResponseEntity<Map<String, Object>> ingestBatch(
             @RequestHeader("X-Tenant-Id") UUID tenantId,
             @Valid @RequestBody DispatchRequest request) {
 
         UUID batchId = UUID.randomUUID();
-        long unitCostMicros = "SMS".equalsIgnoreCase(request.channel()) ? 40000L : 5000L; // 4.00 NGN SMS, 0.50 Email
-        long totalEstimatedCost = unitCostMicros * request.items().size();
+        long unitCostMicros = unitCostMicros(request.channel());
+        long totalEstimatedCost = Math.multiplyExact(unitCostMicros, request.items().size());
 
-        // 1. Atomic Wallet Check & Deduction in Redis
-        if (!redisService.deductBalance(tenantId, totalEstimatedCost)) {
+        if (!redisService.deductBalance(tenantId, batchId, totalEstimatedCost)) {
             return ResponseEntity.status(HttpStatus.PAYMENT_REQUIRED)
                     .body(Map.of("error", "INSUFFICIENT_FUNDS"));
         }
@@ -51,61 +53,64 @@ public class IngestionController {
         Instant now = Instant.now();
 
         for (DispatchRequest.RecipientItem item : request.items()) {
-            // 2. Idempotency Guard
             if (!redisService.tryClaimIdempotency(tenantId, item.clientMsgId())) {
                 skippedCount++;
                 continue;
             }
 
             UUID messageId = UUID.randomUUID();
-            String carrier;
-            String targetTopic;
+            String channel = request.channel().toUpperCase(Locale.ROOT);
+            String trafficType = request.trafficType().toUpperCase(Locale.ROOT);
 
-            if ("SMS".equalsIgnoreCase(request.channel())) {
-                // 3. DND Compliance Check for Promotional SMS
-                if ("PROMOTIONAL".equalsIgnoreCase(request.trafficType())
-                        && redisService.isDndRegistered(item.recipient())) {
-                    skippedCount++;
-                    telemetrySink.record(new TelemetryEvent(
-                            now, tenantId, batchId, messageId, "SMS", request.trafficType(),
-                            "NONE", item.recipient(), request.senderId(), "DND_BLOCKED",
-                            "", "NCC_DND", 0, 1
-                    ));
-                    continue;
-                }
-
-                carrier = redisService.resolveSmsCarrier(item.recipient());
-                targetTopic = resolveSmsTopic(request.trafficType(), carrier);
-            } else {
-                carrier = "AWS_SES";
-                targetTopic = "TRANSACTIONAL".equalsIgnoreCase(request.trafficType())
-                        ? KafkaConfig.TOPIC_EMAIL_TX
-                        : KafkaConfig.TOPIC_EMAIL_PROMO;
+            if ("SMS".equals(channel)
+                    && "PROMOTIONAL".equals(trafficType)
+                    && redisService.isDndRegistered(item.recipient())) {
+                skippedCount++;
+                telemetrySink.record(new TelemetryEvent(
+                        now, tenantId, batchId, messageId, channel, trafficType,
+                        "NONE", item.recipient(), request.senderId(), "DND_BLOCKED",
+                        "", "NCC_DND", 0, 1
+                ));
+                continue;
             }
 
+            String carrier = "SMS".equals(channel)
+                    ? redisService.resolveSmsCarrier(item.recipient())
+                    : "AWS_SES";
+            String targetTopic = resolveTargetTopic(channel, trafficType, carrier);
+
             MessageEvent event = new MessageEvent(
-                    messageId, tenantId, batchId, request.channel().toUpperCase(),
-                    request.trafficType().toUpperCase(), carrier, request.senderId(),
-                    item.recipient(), item.subject(), item.body(), request.webhookUrl(),
-                    1, now
+                    messageId, tenantId, batchId, channel, trafficType, carrier,
+                    request.senderId(), item.recipient(), item.subject(), item.body(),
+                    request.webhookUrl(), 1, now
             );
 
-            // 4. Asynchronous Kafka Produce (Partition key = recipient for SMS ordering, batchId for Email)
-            String partitionKey = "SMS".equalsIgnoreCase(request.channel()) ? item.recipient() : batchId.toString();
-            kafkaTemplate.send(targetTopic, partitionKey, event);
+            String partitionKey = "SMS".equals(channel)
+                    ? item.recipient()
+                    : batchId.toString();
 
-            // 5. Append QUEUED telemetry event
+            kafkaTemplate.send(targetTopic, partitionKey, event)
+                    .whenComplete((result, error) -> {
+                        if (error != null) {
+                            redisService.refundBalance(tenantId, batchId, unitCostMicros, "KAFKA_PRODUCE_REFUND");
+                            redisService.releaseIdempotency(tenantId, item.clientMsgId());
+                            telemetrySink.record(new TelemetryEvent(
+                                    Instant.now(), tenantId, batchId, messageId, channel, trafficType,
+                                    carrier, item.recipient(), request.senderId(), "FAILED",
+                                    "", "KAFKA_PRODUCE_FAILED", 0, 1
+                            ));
+                        }
+                    });
+
             telemetrySink.record(new TelemetryEvent(
-                    now, tenantId, batchId, messageId, event.channel(), event.trafficType(),
-                    carrier, item.recipient(), request.senderId(), "QUEUED",
-                    "", "000", 0, 1
+                    now, tenantId, batchId, messageId, channel, trafficType, carrier,
+                    item.recipient(), request.senderId(), "QUEUED", "", "000", 0, 1
             ));
             acceptedCount++;
         }
 
-        // Refund unused balance for skipped/DND-blocked items
         if (skippedCount > 0) {
-            redisService.refundBalance(tenantId, skippedCount * unitCostMicros);
+            redisService.refundBalance(tenantId, batchId, Math.multiplyExact(skippedCount, unitCostMicros), "SKIPPED_REFUND");
         }
 
         return ResponseEntity.accepted().body(Map.of(
@@ -116,13 +121,23 @@ public class IngestionController {
         ));
     }
 
-    private String resolveSmsTopic(String trafficType, String carrier) {
-        if ("PROMOTIONAL".equalsIgnoreCase(trafficType)) {
+    private long unitCostMicros(String channel) {
+        return "SMS".equalsIgnoreCase(channel) ? SMS_UNIT_COST_MICROS : EMAIL_UNIT_COST_MICROS;
+    }
+
+    private String resolveTargetTopic(String channel, String trafficType, String carrier) {
+        if ("EMAIL".equals(channel)) {
+            return "PROMOTIONAL".equals(trafficType)
+                    ? KafkaConfig.TOPIC_EMAIL_PROMO
+                    : KafkaConfig.TOPIC_EMAIL_TX;
+        }
+        if ("PROMOTIONAL".equals(trafficType)) {
             return KafkaConfig.TOPIC_SMS_PROMO;
         }
         return switch (carrier) {
             case "GLO" -> KafkaConfig.TOPIC_SMS_TX_GLO;
             case "AIRTEL" -> KafkaConfig.TOPIC_SMS_TX_AIRTEL;
+            case "9MOBILE" -> KafkaConfig.TOPIC_SMS_TX_9MOBILE;
             default -> KafkaConfig.TOPIC_SMS_TX_MTN;
         };
     }

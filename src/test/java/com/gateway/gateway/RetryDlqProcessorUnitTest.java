@@ -21,6 +21,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -65,7 +66,7 @@ class RetryDlqProcessorUnitTest {
         verify(zSetOps, times(1)).add(eq("gateway:retry:schedule"), contains("\"attempt\":2"), anyDouble());
 
         // Attempt 3 -> refunded 40,000 micros and marked FAILED in ClickHouse
-        verify(redisService).refundBalance(tenantId, 40_000L);
+        verify(redisService).refundBalance(eq(tenantId), eq(exhaustedRetry.batchId()), eq(40_000L), eq("MAX_RETRIES_REFUND"));
         verify(telemetrySink).record(argThat((TelemetryEvent e) -> "FAILED".equals(e.status())));
         verify(ack).acknowledge();
     }
@@ -82,6 +83,8 @@ class RetryDlqProcessorUnitTest {
         when(zSetOps.rangeByScore(eq("gateway:retry:schedule"), eq(0.0), anyDouble(), eq(0L), eq(2000L)))
                 .thenReturn(Set.of(serialized));
         when(zSetOps.remove("gateway:retry:schedule", serialized)).thenReturn(1L);
+        when(kafkaTemplate.send(anyString(), anyString(), any()))
+                .thenReturn(CompletableFuture.completedFuture(null));
 
         processor.dispatchDueRetries();
 
